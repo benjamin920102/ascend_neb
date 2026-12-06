@@ -136,19 +136,18 @@ static __aicore__ inline void forward_layer(const neb2_arch *A, const __gm__ int
 static __aicore__ inline void backward_layer(const neb2_arch *A, const __gm__ int8_t *wl, __gm__ int32_t *gl, work *W, int i) {
   const neb2_layer *L = &A->l[i];
   layer_buf *B = &W->b[i];
-  const int nc = conv_size(L), no = out_size(L), ni = in_size(L);
-  for (int j = 0; j < nc; j++) B->d[j] = 0;
-  for (int j = 0; j < no; j++) B->d[B->arg[j]] = B->e[j];
-  /* no gradient through a clipped activation, except on the output layer (as in spec/shares.md): with the mask there,
-   * an output saturated on the wrong side would stop every gradient for good */
-  if (i != A->nlayers - 1)
-    for (int g = 0; g < nc; g++)
-      if (B->y[g] < -8 || B->y[g] > 7) B->d[g] = 0;
   const __gm__ int8_t *in = B->in;
   const int send = L->nsrc > 0;
   if (send)
-    for (int j = 0; j < ni; j++) B->mm[j] = 0;
+    for (int j = 0; j < in_size(L); j++) B->mm[j] = 0;
   if (L->kind == NEB2_LINEAR) {
+    const int nc = conv_size(L);
+    for (int j = 0; j < nc; j++) B->d[j] = 0;
+    for (int j = 0; j < out_size(L); j++) B->d[B->arg[j]] = B->e[j];
+    // The output layer remains unmasked even when its activation is saturated.
+    if (i != A->nlayers - 1)
+      for (int j = 0; j < nc; j++)
+        if (B->y[j] < -8 || B->y[j] > 7) B->d[j] = 0;
     for (int o = 0; o < L->cout; o++) {
       const int32_t d = B->d[o];
       if (d == 0) continue;
@@ -160,20 +159,37 @@ static __aicore__ inline void backward_layer(const neb2_arch *A, const __gm__ in
     }
   } else if (L->kind == NEB2_CONV1D) {
     const int n = L->in_len, cl = L->conv_len, k = L->k, st = L->stride, pad = L->pad;
-    for (int o = 0; o < L->cout; o++)
-      for (int p = 0; p < cl; p++) {
-        const int32_t d = B->d[o * cl + p];
+    const int taps = L->cin * k;
+    for (int o = 0; o < L->cout; o++) {
+      const int grid_base = o * cl;
+      const int pool_base = o * L->out_len;
+      const size_t weight_base = (size_t)o * taps;
+      constexpr int max_taps = 8 * 5; // KEP1 convolution has at most eight inputs and five taps.
+      int32_t channel_gradient[max_taps] = {};
+      int8_t channel_weights[max_taps];
+      if (send)
+        for (int j = 0; j < taps; j++) channel_weights[j] = wl[weight_base + j];
+      // The pooling windows are disjoint. Only the saved winner can carry a gradient.
+      for (int j = 0; j < L->out_len; j++) {
+        const int32_t d = B->e[pool_base + j];
         if (d == 0) continue;
+        const int winner = B->arg[pool_base + j];
+        const int32_t y = B->y[winner];
+        if (y < -8 || y > 7) continue;
+        const int start = (winner - grid_base) * st - pad;
+        const int first_tap = start < 0 ? -start : 0;
+        const int end_tap = n - start < k ? n - start : k;
         for (int c = 0; c < L->cin; c++) {
-          const size_t wo = ((size_t)o * L->cin + c) * k;
-          for (int t = 0; t < k; t++) {
-            const int q = p * st + t - pad;
-            if (q < 0 || q >= n) continue;
-            gl[wo + t] += d * in[c * n + q];
-            if (send) B->mm[c * n + q] += d * wl[wo + t];
+          const int offset = c * k;
+          for (int t = first_tap; t < end_tap; t++) {
+            const int q = c * n + start + t;
+            channel_gradient[offset + t] += d * in[q];
+            if (send) B->mm[q] += d * channel_weights[offset + t];
           }
         }
       }
+      for (int j = 0; j < taps; j++) gl[weight_base + j] += channel_gradient[j];
+    }
   }
   if (!send) return;
   int at = 0;

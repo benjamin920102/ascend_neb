@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.16)
+find_package(ASC REQUIRED)
+project(neb_kep1_aic_batch LANGUAGES ASC CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindNebACL.cmake")
+set(CMAKE_ASC_ARCHITECTURES dav-2201 CACHE STRING "NPU architecture")
+add_library(neb_kep1_aic_batch SHARED kep1.asc cube_dense.asc bridge.cpp)
+set_target_properties(neb_kep1_aic_batch PROPERTIES POSITION_INDEPENDENT_CODE ON LINKER_LANGUAGE ASC)
+# Use BiSheng for the final shared-library link, not the ordinary C++ driver.
+# Keep undefined strong symbols from silently escaping into the shared library.
+target_link_options(neb_kep1_aic_batch PRIVATE "--npu-arch=${CMAKE_ASC_ARCHITECTURES}" "-Wl,-z,defs")
+target_compile_options(neb_kep1_aic_batch PRIVATE $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=${CMAKE_ASC_ARCHITECTURES}>)
+target_include_directories(neb_kep1_aic_batch PRIVATE "${NEB_ACL_INCLUDE_DIR}")
+# Host linker does not necessarily inherit the ASC compiler library search path.
+get_filename_component(_neb_acl_libdir "${NEB_ACL_LIBRARY}" DIRECTORY)
+target_link_directories(neb_kep1_aic_batch PRIVATE "${_neb_acl_libdir}" ${_neb_lib_hints})
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindNebRuntime.cmake")
+target_link_libraries(neb_kep1_aic_batch PRIVATE tiling_api register platform ${_neb_runtime_libs} "${NEB_ACL_LIBRARY}" m dl pthread)
+set_target_properties(neb_kep1_aic_batch PROPERTIES BUILD_RPATH "${_neb_acl_libdir};${_neb_runtime_dirs}")
+set_target_properties(neb_kep1_aic_batch PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

@@ -1,4 +1,4 @@
-"""NEB mainnet KEP1 miner for Suprnova Stratum or the upstream neb-pool/1 protocol."""
+"""NEB 1.1.0 mainnet KEP1 miner for Stratum and the upstream neb-pool/1 protocol."""
 
 import argparse
 import asyncio
@@ -14,12 +14,12 @@ import re
 import struct
 import time
 
-from asc_backend import Ascend, MAX_BATCH
+from asc_backend import Ascend, MAX_BATCH, PROFILE_STAGES
 from kep1 import ROOT, MAINNET_DATASET_HASH, digest, load_datasets, unpack_weights, weights_hash
 from selftest import run_benchmark, run_selftest
 
 MAX_TARGET = (1 << 256) - 1
-COMBINED_FROM = 30420
+MINER_AGENT = "neb-kep1/1.1.0"
 MAINNET_CHAIN = bytes.fromhex(
     "da2f5af7bb4c5e2bcc8d558b2f4f01d4c88557a943e6cff9cd035638fe9439ae"
 )
@@ -94,16 +94,14 @@ class Job:
             expiry = None
         else:
             job, = params
+            height = u32(job["height"])
             job_id, parent = job["job_id"], job["parent"]
             coinb1, coinb2, branch = job["coinbase_prefix"], job["coinbase_suffix"], job["branch"]
             version, bits = u32(job["version"]), u32(job["bits"])
             ntime = u32(job["time_start"])
             ntime_max = u32(ntime + u32(job["time_window"]))
-            clean, height = job["clean"], u32(job["height"])
-            if height >= COMBINED_FROM:
-                model, slot = job.get("weights_hashes"), job.get("slots")
-            else:
-                model, slot = job.get("weights_hash"), job.get("slot")
+            clean = job["clean"]
+            model, slot = job.get("weights_hashes"), job.get("slots")
             tx_count, shares_root, expiry = u32(job["tx_count"]), job["shares_root"], job["expiry"]
             if target_value(unhex(job["target"], 32)) != block_target(bits):
                 raise ValueError("job block target disagrees with bits")
@@ -114,16 +112,10 @@ class Job:
         if (not isinstance(job_id, str) or not job_id or type(clean) is not bool
                 or not isinstance(branch, list) or not tx_count or ntime > ntime_max):
             raise ValueError("invalid job fields")
-        if height >= COMBINED_FROM:
-            if (not isinstance(slot, list) or not isinstance(model, list)
-                    or len(slot) != 2 or len(model) != 2 or tuple(map(u32, slot)) != (0, 1)):
-                raise ValueError(f"job at height {height} must name both KEP1 models in slot order")
-            models = tuple((index, unhex(model_hash, 32)) for index, model_hash in zip(slot, model))
-        else:
-            slot = u32(slot)
-            if slot != height % 2:
-                raise ValueError("job dataset slot does not match mainnet height")
-            models = ((slot, unhex(model, 32)),)
+        if (not isinstance(slot, list) or not isinstance(model, list)
+                or len(slot) != 2 or len(model) != 2 or tuple(map(u32, slot)) != (0, 1)):
+            raise ValueError(f"job at height {height} must name both KEP1 models in slot order")
+        models = tuple((index, unhex(model_hash, 32)) for index, model_hash in zip(slot, model))
         block_target(bits)
         return cls(job_id, clean, height, models,
                    version, bits, ntime, ntime_max, unhex(parent, 32),
@@ -142,6 +134,8 @@ class Job:
                 + struct.pack("<II", ntime, self.bits))
 
     def submit(self, login, extranonce2, ntime, nonce, protocol):
+        ntime, nonce = u32(ntime), u32(nonce)
+        # Both protocols recompute the ticket from the submitted header fields.
         if protocol == "stratum":
             ntime, nonce = f"{ntime:08x}", f"{nonce:08x}"
         return [login, self.job_id, extranonce2.hex(), ntime, nonce]
@@ -194,10 +188,10 @@ class PoolClient:
         self.changed = asyncio.Event()
         self.capacity = asyncio.Event()
 
-    async def send(self, writer, method, params):
+    async def send(self, writer, method, params, job=None):
         rid = self.next_id
         self.next_id += 1
-        self.pending[rid] = method
+        self.pending[rid] = (method, job)
         writer.write((json.dumps(dict(id=rid, method=method, params=params)) + "\n").encode())
         await writer.drain()
 
@@ -247,7 +241,7 @@ class PoolClient:
             self.last_notify = (job, self.target)
             self.prepare_work()
         elif method is None and msg.get("id") in self.pending:
-            request = self.pending.pop(msg["id"])
+            request, job = self.pending.pop(msg["id"])
             self.capacity.set()
             result, error = msg.get("result"), msg.get("error")
             if request == "mining.subscribe":
@@ -262,7 +256,9 @@ class PoolClient:
                 print("[Authorize] OK")
                 self.prepare_work()
             else:
-                print("[Submit] accepted" if result is True and error is None else f"[Submit] rejected {error}")
+                status = "accepted" if result is True and error is None else "rejected"
+                reason = f" error={error}" if error is not None else ""
+                print(f"[Submit] {status} job={job.job_id}{reason}")
 
     def prepare_work(self):
         if self.last_notify is None or self.en2_size is None or not self.authorized:
@@ -301,12 +297,11 @@ class PoolClient:
                 self.handle(msg)
 
     async def mine(self, writer):
-        started = time.monotonic()
-        scanned = 0
-        stage_ms = [0.0] * 6
+        started = None
         while True:
             work = self.work
             if work is None or work.job.expired():
+                started = None
                 self.changed.clear()
                 await self.changed.wait()
                 continue
@@ -317,25 +312,34 @@ class PoolClient:
             prefix, en2, ntime, nonces = batch
             generation = self.generation
             job, target = work.job, work.target
-            hits, timings = await asyncio.to_thread(
+            if started is None:
+                started = time.monotonic()
+                scanned = 0
+                stage_ms = [0.0] * len(PROFILE_STAGES)
+            scan = asyncio.create_task(asyncio.to_thread(
                 self.engine.hits, work.models, prefix, nonces, target
-            )
+            ))
+            try:
+                hits, timings = await asyncio.shield(scan)
+            except asyncio.CancelledError:
+                # The native scan still owns the device buffers until both streams finish.
+                await asyncio.gather(scan, return_exceptions=True)
+                raise
             if timings is not None:
                 for index, milliseconds in enumerate(timings):
                     stage_ms[index] += milliseconds
             scanned += len(nonces)
             now = time.monotonic()
             if now - started >= 10:
-                print(f"[Speed] {scanned / (now - started):.1f} nonce/s")
+                print(f"[Speed] {scanned / (now - started):.1f} combined attempts/s")
                 if stage_ms[0]:
-                    names = ("stream", "cube_fwd", "cube_bwd", "prepare", "prepare_bwd", "finish")
                     stages = " ".join(
                         f"{name}={milliseconds / scanned:.3f}"
-                        for name, milliseconds in zip(names, stage_ms)
+                        for name, milliseconds in zip(PROFILE_STAGES, stage_ms)
                     )
-                    print(f"[KEP1 profile] {stages} ms/nonce")
+                    print(f"[KEP1 profile] {stages} device-ms/attempt")
                 scanned = 0
-                stage_ms = [0.0] * 6
+                stage_ms = [0.0] * len(PROFILE_STAGES)
                 started = now
             for nonce in hits:
                 while len(self.pending) >= 64 and generation == self.generation and not job.expired():
@@ -347,7 +351,7 @@ class PoolClient:
                 if generation != self.generation or job.expired():
                     break
                 await self.send(writer, "mining.submit",
-                                job.submit(self.args.worker, en2, ntime, nonce, self.protocol))
+                                job.submit(self.args.worker, en2, ntime, nonce, self.protocol), job)
 
     async def run(self):
         reader, writer = await asyncio.wait_for(
@@ -355,7 +359,7 @@ class PoolClient:
         )
         tasks = []
         try:
-            subscribe = ["neb-kep1/1.0"]
+            subscribe = [MINER_AGENT]
             if self.protocol == "neb-pool":
                 subscribe.append("neb-pool/1")
             await self.send(writer, "mining.subscribe", subscribe)
@@ -385,7 +389,7 @@ def main():
     offline = parser.add_mutually_exclusive_group()
     offline.add_argument("--selftest", action="store_true", help="check NPU tickets without connecting to a pool")
     offline.add_argument("--benchmark", type=int, metavar="BATCHES",
-                         help="measure each model mode offline against the same inputs")
+                         help="measure Combined Ticket throughput offline")
     args = parser.parse_args()
     if args.benchmark is not None and not 1 <= args.benchmark <= (1 << 32) // MAX_BATCH - 1:
         parser.error("--benchmark batch count out of range")
@@ -402,7 +406,7 @@ def main():
         engine = Ascend(device)
         engine.setup(datasets)
         print(f"[KEP1] backend=ascend device={device} core=AIC cube=INT4 "
-              f"prepare=AIV batch={engine.batch_limit} ready")
+              f"prepare=AIV mode=combined batch={engine.batch_limit} ready")
         if args.selftest:
             run_selftest(engine)
         elif args.benchmark:

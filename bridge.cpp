@@ -11,7 +11,7 @@
 extern "C" void neb_prepare_vector_launch(uint32_t, aclrtStream, void *, void *, void *, void *, void *);
 extern "C" void neb_pack_weights_launch(aclrtStream, void *, void *);
 extern "C" void neb_backward_launch(uint32_t, aclrtStream, void *, void *, void *, void *, void *, void *);
-extern "C" void neb_finish_launch(uint32_t, aclrtStream, void *, void *, void *, void *, void *);
+extern "C" void neb_finish_launch(uint32_t, aclrtStream, void *, void *, void *, void *);
 extern "C" void neb_cube_launch(uint32_t, aclrtStream, void *, void *, void *, void *, void *, void *, uint32_t, uint32_t);
 extern "C" size_t neb_tiling_size();
 extern "C" int neb_tiling(void *, size_t, uint32_t *, size_t *);
@@ -42,34 +42,31 @@ struct DeviceBuffer {
     }
 };
 
-struct Engine {
-    aclrtContext context = nullptr;
+// Each stream owns every buffer that a kernel may write.
+struct ScanLane {
     aclrtStream stream = nullptr;
-    struct ModelBuffers {
-        DeviceBuffer weights, right;
-        std::array<uint8_t, kep1::ModelBytes> loaded_weights;
-        bool has_weights = false;
-    };
-    struct Buffers {
-        DeviceBuffer rows[2], control, workspace, results;
-        ModelBuffers models[2];
-        DeviceBuffer left, sums, cube_workspace, tiling;
-        DeviceBuffer back_left, back_right, back_sums;
-    };
-    std::unique_ptr<Buffers> buffers;
     std::array<aclrtEvent, 6> timeline{};
-    bool initialized = false;
-    uint32_t cube_cores = 0;
-    uint32_t counts[2] = {};
+    DeviceBuffer control, workspace, results;
+    DeviceBuffer left, sums, cube_workspace;
+    DeviceBuffer back_left, back_right, back_sums;
 
-    ~Engine() {
-        if (context) aclrtSetCurrentContext(context);
+    ~ScanLane() {
         if (stream) aclrtSynchronizeStream(stream);
         for (auto event : timeline) if (event) aclrtDestroyEvent(event);
-        buffers.reset();
         if (stream) aclrtDestroyStream(stream);
-        if (context) aclrtDestroyContext(context);
-        if (initialized) aclFinalize();
+    }
+
+    void init(size_t batch, size_t cube_workspace_size) {
+        check(aclrtCreateStream(&stream), "aclrtCreateStream");
+        control.allocate(kep1::ControlBytes);
+        workspace.allocate(batch * kep1::ScratchBytes);
+        results.allocate(batch * kep1::ResultBytes);
+        left.allocate(batch * kep1::DenseTiles * kep1::LeftTileBytes);
+        sums.allocate(batch * kep1::DenseTiles * kep1::SumTileBytes);
+        back_left.allocate(batch * 3 * kep1::LeftTileBytes);
+        back_right.allocate(batch * kep1::DenseTiles * kep1::RightTileBytes);
+        back_sums.allocate(batch * kep1::BackTiles * kep1::SumTileBytes);
+        cube_workspace.allocate(cube_workspace_size ? cube_workspace_size : 512);
     }
 
     void record(size_t index) {
@@ -82,34 +79,134 @@ struct Engine {
         check(aclrtEventElapsedTime(milliseconds, timeline[first], timeline[end]), "aclrtEventElapsedTime");
     }
 
+    void read(uint32_t count, void *output, float *timing) {
+        if (timing) {
+            elapsed(0, 5, timing);
+            elapsed(1, 2, timing + 1);
+            elapsed(3, 4, timing + 2);
+            elapsed(0, 1, timing + 3);
+            elapsed(2, 3, timing + 4);
+            elapsed(4, 5, timing + 5);
+        }
+        const size_t size = count * kep1::ResultBytes;
+        check(aclrtMemcpy(output, size, results.ptr, size, ACL_MEMCPY_DEVICE_TO_HOST), "copy NPU results");
+    }
+};
+
+struct Engine {
+    aclrtContext context = nullptr;
+    struct ModelBuffers {
+        DeviceBuffer weights, right;
+        std::array<uint8_t, kep1::ModelBytes> loaded_weights;
+        bool has_weights = false;
+
+        void cache(const void *source, bool changed) {
+            if (changed) {
+                std::memcpy(loaded_weights.data(), source, loaded_weights.size());
+                has_weights = true;
+            }
+        }
+    };
+    struct Buffers {
+        DeviceBuffer rows[2], tiling;
+        ModelBuffers models[2];
+    };
+    std::unique_ptr<Buffers> buffers;
+    std::unique_ptr<ScanLane> primary, secondary;
+    bool initialized = false;
+    uint32_t cube_cores = 0;
+    uint32_t counts[2] = {};
+    size_t cube_workspace_size = 0;
+
+    ~Engine() {
+        if (context) aclrtSetCurrentContext(context);
+        secondary.reset();
+        primary.reset();
+        buffers.reset();
+        if (context) aclrtDestroyContext(context);
+        if (initialized) aclFinalize();
+    }
+
+    uint32_t batch_limit() const {
+        return std::min(cube_cores, uint32_t(kep1::MaxBatch));
+    }
+
+    std::unique_ptr<ScanLane> create_lane() const {
+        auto lane = std::make_unique<ScanLane>();
+        lane->init(batch_limit(), cube_workspace_size);
+        return lane;
+    }
+
     void init(int device) {
         check(aclInit(nullptr), "aclInit");
         initialized = true;
         check(aclrtSetDevice(device), "aclrtSetDevice");
         check(aclrtCreateContext(&context, device), "aclrtCreateContext");
-        check(aclrtCreateStream(&stream), "aclrtCreateStream");
         const size_t tiling_size = neb_tiling_size();
         std::vector<uint32_t> tiling((tiling_size + 3) / 4, 0);
-        size_t workspace_size = 0;
-        if (neb_tiling(tiling.data(), tiling_size, &cube_cores, &workspace_size) != 0 || !cube_cores)
+        if (neb_tiling(tiling.data(), tiling_size, &cube_cores, &cube_workspace_size) != 0 || !cube_cores)
             throw std::runtime_error("INT4 Cube tiling failed");
-        const size_t batch = std::min(cube_cores, uint32_t(kep1::MaxBatch));
         buffers = std::make_unique<Buffers>();
         for (auto &model : buffers->models) {
             model.weights.allocate(kep1::ModelBytes);
             model.right.allocate(2 * kep1::DenseTiles * kep1::RightTileBytes);
         }
-        buffers->control.allocate(kep1::ControlBytes);
-        buffers->workspace.allocate(batch * kep1::ScratchBytes);
-        buffers->results.allocate(batch * kep1::ResultBytes);
-        buffers->left.allocate(batch * kep1::DenseTiles * kep1::LeftTileBytes);
-        buffers->sums.allocate(batch * kep1::DenseTiles * kep1::SumTileBytes);
-        buffers->back_left.allocate(batch * 3 * kep1::LeftTileBytes);
-        buffers->back_right.allocate(batch * kep1::DenseTiles * kep1::RightTileBytes);
-        buffers->back_sums.allocate(batch * kep1::BackTiles * kep1::SumTileBytes);
         buffers->tiling.allocate(tiling_size);
         buffers->tiling.write(tiling.data(), tiling_size);
-        buffers->cube_workspace.allocate(workspace_size ? workspace_size : 512);
+        primary = create_lane();
+        secondary = create_lane();
+    }
+
+    void begin(uint32_t count) {
+        if (count > batch_limit()) throw std::runtime_error("batch exceeds visible AIC cores");
+        check(aclrtSetCurrentContext(context), "aclrtSetCurrentContext");
+    }
+
+    bool configure(ScanLane &lane, uint32_t slot, const void *weights, const void *control) {
+        if (!counts[slot]) throw std::runtime_error("dataset missing");
+        auto &model = buffers->models[slot];
+        std::array<uint8_t, kep1::ControlBytes> input{};
+        std::memcpy(input.data(), control, kep1::ControlHeaderBytes);
+        for (int i = 0; i < 4; i++)
+            input[kep1::ControlRowCountOffset + i] = uint8_t(counts[slot] >> (8 * i));
+        input[kep1::ControlSampleBlockOffset] = uint8_t(slot);
+        const bool changed = !model.has_weights ||
+            std::memcmp(model.loaded_weights.data(), weights, kep1::ModelBytes) != 0;
+        if (changed) {
+            model.has_weights = false;
+            model.weights.write(weights, kep1::ModelBytes);
+        }
+        lane.control.write(input.data(), input.size());
+        return changed;
+    }
+
+    void enqueue(ScanLane &lane, uint32_t slot, uint32_t count, bool changed_weights, bool timing) {
+        auto &model = buffers->models[slot];
+        auto rows = buffers->rows[slot].ptr;
+        if (timing) lane.record(0);
+        if (changed_weights)
+            neb_pack_weights_launch(lane.stream, model.weights.ptr, model.right.ptr);
+        neb_prepare_vector_launch(count, lane.stream, rows, model.weights.ptr,
+                                  lane.control.ptr, lane.workspace.ptr, lane.left.ptr);
+        auto cube = [&](uint32_t tiles, bool backward, DeviceBuffer &left,
+                        DeviceBuffer &right, DeviceBuffer &sums) {
+            for (uint32_t first = 0; first < tiles; first += cube_cores) {
+                const uint32_t blocks = std::min(cube_cores, tiles - first);
+                neb_cube_launch(blocks, lane.stream, left.ptr, right.ptr, sums.ptr,
+                                lane.cube_workspace.ptr, buffers->tiling.ptr, model.right.ptr,
+                                first, backward);
+            }
+        };
+        if (timing) lane.record(1);
+        cube(count * kep1::DenseTiles, false, lane.left, model.right, lane.sums);
+        if (timing) lane.record(2);
+        neb_backward_launch(count, lane.stream, rows, model.weights.ptr, lane.workspace.ptr,
+                            lane.sums.ptr, lane.back_left.ptr, lane.back_right.ptr);
+        if (timing) lane.record(3);
+        cube(count * kep1::BackTiles, true, lane.back_left, lane.back_right, lane.back_sums);
+        if (timing) lane.record(4);
+        neb_finish_launch(count, lane.stream, model.weights.ptr, lane.workspace.ptr, lane.back_sums.ptr, lane.results.ptr);
+        if (timing) lane.record(5);
     }
 };
 }
@@ -132,7 +229,7 @@ extern "C" void *neb_create(int device) { return neb_create_vector(device); }
 
 extern "C" uint32_t neb_batch_limit(const void *handle) {
     const auto &engine = *static_cast<const Engine *>(handle);
-    return std::min(engine.cube_cores, uint32_t(kep1::MaxBatch));
+    return engine.batch_limit();
 }
 
 extern "C" int neb_upload(void *handle, uint32_t slot, const void *rows, uint32_t count) {
@@ -153,93 +250,38 @@ extern "C" int neb_upload(void *handle, uint32_t slot, const void *rows, uint32_
     }
 }
 
-static int scan(void *handle, uint32_t slot, const void *weights, const void *control,
-                uint32_t count, void *output, float *timing, bool stage_timing, bool digest_only) {
+// Both output planes contain count result rows, in slot order.
+extern "C" int neb_scan_combined_digests(void *handle, const void *weights0, const void *weights1,
+                                          const void *control, uint32_t count, void *output, float *timing) {
     try {
-        if (!handle || slot >= 2 || !weights || !control || !count || count > kep1::MaxBatch || !output)
-            throw std::runtime_error("invalid NPU batch");
+        if (!handle || !weights0 || !weights1 || !control || !count || count > kep1::MaxBatch || !output)
+            throw std::runtime_error("invalid combined NPU batch");
         auto &engine = *static_cast<Engine *>(handle);
-        if (count > engine.cube_cores) throw std::runtime_error("batch exceeds visible AIC cores");
-        if (!engine.counts[slot]) throw std::runtime_error("dataset missing");
-        check(aclrtSetCurrentContext(engine.context), "aclrtSetCurrentContext");
-        auto &buffers = *engine.buffers;
-        auto &model = buffers.models[slot];
-        std::array<uint8_t, kep1::ControlBytes> input{};
-        std::memcpy(input.data(), control, kep1::ControlInputBytes);
-        for (int i = 0; i < 4; i++)
-            input[kep1::ControlRowCountOffset + i] = uint8_t(engine.counts[slot] >> (8 * i));
-        input[kep1::ControlSampleBlockOffset] = digest_only ? uint8_t(slot) : 0;
-        input[kep1::ControlDigestOnlyOffset] = digest_only;
-        const bool changed_weights = !model.has_weights ||
-            std::memcmp(model.loaded_weights.data(), weights, kep1::ModelBytes) != 0;
-        if (changed_weights) {
-            model.has_weights = false;
-            model.weights.write(weights, kep1::ModelBytes);
+        engine.begin(count);
+        auto &first = *engine.primary;
+        auto &second = *engine.secondary;
+        const bool changed0 = engine.configure(first, 0, weights0, control);
+        const bool changed1 = engine.configure(second, 1, weights1, control);
+        try {
+            engine.enqueue(first, 0, count, changed0, timing != nullptr);
+            engine.enqueue(second, 1, count, changed1, timing != nullptr);
+            check(aclrtSynchronizeStream(first.stream), "KEP1 synchronize slot 0");
+            check(aclrtSynchronizeStream(second.stream), "KEP1 synchronize slot 1");
+        } catch (...) {
+            aclrtSynchronizeStream(first.stream);
+            aclrtSynchronizeStream(second.stream);
+            throw;
         }
-        buffers.control.write(input.data(), input.size());
-        if (timing) engine.record(0);
-        if (changed_weights)
-            neb_pack_weights_launch(engine.stream, model.weights.ptr, model.right.ptr);
-        neb_prepare_vector_launch(count, engine.stream, buffers.rows[slot].ptr, model.weights.ptr,
-                                  buffers.control.ptr, buffers.workspace.ptr, buffers.left.ptr);
-        auto cube = [&](uint32_t tiles, bool backward, DeviceBuffer &left,
-                        DeviceBuffer &right, DeviceBuffer &sums) {
-            for (uint32_t first = 0; first < tiles; first += engine.cube_cores) {
-                const uint32_t blocks = std::min(engine.cube_cores, tiles - first);
-                neb_cube_launch(blocks, engine.stream, left.ptr, right.ptr, sums.ptr,
-                                buffers.cube_workspace.ptr, buffers.tiling.ptr, model.right.ptr,
-                                first, backward);
-            }
-        };
-        if (timing) engine.record(1);
-        cube(count * kep1::DenseTiles, false, buffers.left, model.right, buffers.sums);
-        if (timing) engine.record(2);
-        neb_backward_launch(count, engine.stream, buffers.rows[slot].ptr, model.weights.ptr,
-                            buffers.workspace.ptr, buffers.sums.ptr,
-                            buffers.back_left.ptr, buffers.back_right.ptr);
-        if (timing) engine.record(3);
-        cube(count * kep1::BackTiles, true, buffers.back_left, buffers.back_right, buffers.back_sums);
-        if (timing) engine.record(4);
-        neb_finish_launch(count, engine.stream, model.weights.ptr, buffers.control.ptr,
-                          buffers.workspace.ptr, buffers.back_sums.ptr, buffers.results.ptr);
-        if (timing) engine.record(5);
-        check(aclrtSynchronizeStream(engine.stream), "KEP1 synchronize");
-        if (changed_weights) {
-            std::memcpy(model.loaded_weights.data(), weights, kep1::ModelBytes);
-            model.has_weights = true;
-        }
-        if (timing) {
-            engine.elapsed(0, 5, timing);
-            engine.elapsed(1, 2, timing + 1);
-            engine.elapsed(3, 4, timing + 2);
-            if (stage_timing) {
-                engine.elapsed(0, 1, timing + 3);
-                engine.elapsed(2, 3, timing + 4);
-                engine.elapsed(4, 5, timing + 5);
-            }
-        }
-        const size_t size = count * kep1::ResultBytes;
-        check(aclrtMemcpy(output, size, buffers.results.ptr, size, ACL_MEMCPY_DEVICE_TO_HOST), "copy NPU results");
+        engine.buffers->models[0].cache(weights0, changed0);
+        engine.buffers->models[1].cache(weights1, changed1);
+        first.read(count, output, timing);
+        second.read(count, static_cast<uint8_t *>(output) + count * kep1::ResultBytes,
+                    timing ? timing + 6 : nullptr);
         return 0;
     } catch (const std::exception &ex) {
         error = ex.what();
         return -1;
     }
-}
-
-extern "C" int neb_scan(void *handle, uint32_t slot, const void *weights, const void *control,
-                        uint32_t count, void *output, float *timing) {
-    return scan(handle, slot, weights, control, count, output, timing, false, false);
-}
-
-extern "C" int neb_scan_profile(void *handle, uint32_t slot, const void *weights, const void *control,
-                                uint32_t count, void *output, float *timing) {
-    return scan(handle, slot, weights, control, count, output, timing, true, false);
-}
-
-extern "C" int neb_scan_digests(void *handle, uint32_t slot, const void *weights, const void *control,
-                                uint32_t count, void *output, float *timing) {
-    return scan(handle, slot, weights, control, count, output, timing, true, true);
 }
 
 extern "C" void neb_destroy(void *handle) { delete static_cast<Engine *>(handle); }

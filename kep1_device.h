@@ -285,20 +285,14 @@ static __aicore__ inline void sample_indices(const uint8_t key[32], uint32_t cou
 }
 
 
-// Only the 64-byte ticket preimage and 80-byte candidate header are hashed here.
-static __aicore__ inline void hash_candidate(const uint8_t *input, int length, uint8_t *output) {
+static __aicore__ inline void hash_candidate(const uint8_t *input, uint8_t *output) {
   const uint32_t iv[8] = {0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
                           0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
-  uint32_t result[16];
-  if (length == 64) {
-    compress(iv, input, 64, 0, 1 | 2 | 8, result);
-  } else {
-    uint32_t cv[16];
-    uint8_t tail[64] = {};
-    compress(iv, input, 64, 0, 1, cv);
-    for (int i = 0; i < 16; i++) tail[i] = input[64 + i];
-    compress(cv, tail, 16, 0, 2 | 8, result);
-  }
+  uint32_t cv[16], result[16];
+  uint8_t tail[64] = {};
+  compress(iv, input, 64, 0, 1, cv);
+  for (int i = 0; i < 16; i++) tail[i] = input[64 + i];
+  compress(cv, tail, 16, 0, 2 | 8, result);
   for (int i = 0; i < 8; i++) put_le32(output + 4 * i, result[i]);
 }
 
